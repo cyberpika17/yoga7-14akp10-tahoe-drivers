@@ -1,0 +1,571 @@
+From 8d5c0c4303d741ad0873f362a5a4597d847a9645 Mon Sep 17 00:00:00 2001
+From: Vitaly Cheptsov <4348897+vit9696@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:54:29 +0300
+Subject: [PATCH 1/4] Update Changelog.md
+
+---
+ Changelog.md | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Changelog.md b/Changelog.md
+index 939d1b0..5e8e403 100644
+--- a/Changelog.md
++++ b/Changelog.md
+@@ -1,5 +1,8 @@
+ BrcmPatchRAM Changelog
+ ======================
++#### v2.7.3
++- Added patches for Apple phone sound issues with Intel BT and alike, thx @hexxyan
++
+ #### v2.7.2
+ - Added `bluetoothd` patches for macOS 26 (thx @spotlightishere et al)
+ 
+-- 
+2.43.0
+
+
+From 8f84830abb4278ae7d44b3c5df9d2ba7b92ee620 Mon Sep 17 00:00:00 2001
+From: fengci <13860628+fengci@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 11:25:11 +0800
+Subject: [PATCH 2/4] BlueToolFixup: add an opt-in APFS page-in guard for
+ Sequoia 24H326
+
+Track matching pages by vnode and generation. Invalidate neighbouring patches in the 16 KiB verification blocks before a fault, skipping the required page and existing UPLs. Gate the hook on -btlfxapfs and the tested kernel. Include a userspace page selection test.
+
+Based on the eviction approach reported by Mttw04 in acidanthera/bugtracker#2575.
+---
+ BrcmPatchRAM/BlueToolFixup.cpp | 192 ++++++++++++++++++++++++++++-----
+ BrcmPatchRAM/PageGuard.hpp     |  52 +++++++++
+ README.md                      |   4 +
+ Tests/PageGuard.cpp            |  54 ++++++++++
+ 4 files changed, 273 insertions(+), 29 deletions(-)
+ create mode 100644 BrcmPatchRAM/PageGuard.hpp
+ create mode 100644 Tests/PageGuard.cpp
+
+diff --git a/BrcmPatchRAM/BlueToolFixup.cpp b/BrcmPatchRAM/BlueToolFixup.cpp
+index b3dd32d..1a76027 100644
+--- a/BrcmPatchRAM/BlueToolFixup.cpp
++++ b/BrcmPatchRAM/BlueToolFixup.cpp
+@@ -3,6 +3,8 @@
+ //  BrcmPatchRAM
+ //
+ //  Created by Dhinak G on 6/11/21.
++//  2026-12-17: Track patched VM pages and invalidate their cached
++//  copies before adjacent faults on Sequoia 24H326. See PageGuard.hpp.
+ //
+ 
+ 
+@@ -12,10 +14,121 @@
+ #include <Headers/kern_util.hpp>
+ #include <Headers/kern_version.hpp>
+ #include <Headers/kern_devinfo.hpp>
++#include <IOKit/IOLocks.h>
++#include <kern/thread_call.h>
++#include <sys/ubc.h>
++#include <sys/vnode.h>
++#include "PageGuard.hpp"
+ 
+ 
+ #define MODULE_SHORT "btlfx"
+ 
++namespace PageGuard {
++static FilePages blueTool, bluetoothd;
++static IOSimpleLock *lock;
++static mach_vm_address_t originalPagein;
++static decltype(&ubc_msync) invalidate;
++static decltype(&vnode_vid) generation;
++static bool enabled;
++static thread_call_t publishCall;
++static uint32_t evictions, errors;
++
++// IORegistry updates may allocate. Keep them off the pager and validation paths.
++static void publish(thread_call_param_t context, thread_call_param_t) {
++    auto instance = static_cast<IOService *>(context);
++    instance->setProperty("CacheGuardActive", __atomic_load_n(&enabled, __ATOMIC_ACQUIRE));
++    instance->setProperty("CacheInvalidations", __atomic_load_n(&evictions, __ATOMIC_RELAXED), 32);
++    instance->setProperty("CacheErrors", __atomic_load_n(&errors, __ATOMIC_RELAXED), 32);
++}
++
++static void schedulePublish() {
++    auto call = __atomic_load_n(&publishCall, __ATOMIC_ACQUIRE);
++    if (call)
++        thread_call_enter(call);
++}
++
++static void record(FilePages &file, vnode_t vp, uint64_t offset) {
++    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE))
++        return;
++    const auto vid = generation(vp);
++    IOSimpleLockLock(lock);
++    file.record(vp, vid, offset);
++    IOSimpleLockUnlock(lock);
++}
++
++// A NULL UPL means the filesystem still has to collect its pages. In that
++// case XNU passes the required page as a relative offset in the read cluster.
++// Never invalidate pages in a pre-existing UPL or while holding our lock.
++static void evictNeighbours(FilePages &file, vnode_t vp, vm_object_offset_t start,
++                            upl_size_t size, upl_offset_t required) {
++    const auto vid = generation(vp);
++    uint64_t pages[maxPages];
++    IOSimpleLockLock(lock);
++    // Never wait on another invalidation while holding a pager reference.
++    const auto count = file.invalidating ? 0U : file.neighbours(vp, vid, start, size, required, pages);
++    if (count)
++        file.invalidating = true;
++    IOSimpleLockUnlock(lock);
++    if (!count)
++        return;
++    for (unsigned i = 0; i < count; ++i) {
++        const auto offset = static_cast<off_t>(pages[i]);
++        const auto status = invalidate(vp, offset, offset + PAGE_SIZE, nullptr, UBC_INVALIDATE);
++        __atomic_fetch_add(status ? &errors : &evictions, 1U, __ATOMIC_RELAXED);
++    }
++    IOSimpleLockLock(lock);
++    file.invalidating = false;
++    IOSimpleLockUnlock(lock);
++    schedulePublish();
++}
++
++static int pagein(vnode_t vp, upl_t upl, upl_offset_t required, vm_object_offset_t start,
++                  upl_size_t size, int flags, int *error) {
++    if (vp && !upl) {
++        if (vp == __atomic_load_n(&bluetoothd.node, __ATOMIC_ACQUIRE))
++            evictNeighbours(bluetoothd, vp, start, size, required);
++        else if (vp == __atomic_load_n(&blueTool.node, __ATOMIC_ACQUIRE))
++            evictNeighbours(blueTool, vp, start, size, required);
++    }
++    return FunctionCast(pagein, originalPagein)(vp, upl, required, start, size, flags, error);
++}
++
++static bool requested() {
++    return checkKernelArgument("-btlfxapfs") && !checkKernelArgument("-btlfxnoevict") &&
++           !checkKernelArgument("-x");
++}
++
++static void install(KernelPatcher &patcher) {
++    if (getKernelVersion() != KernelVersion::Sequoia || getKernelMinorVersion() != 6 || !requested())
++        return;
++    constexpr char target[] = "Darwin Kernel Version 24.6.0: Fri Nov 20 15:31:39 PST 2026; root:xnu-11417.140.69.714.21~3/RELEASE_X86_64";
++    auto version = reinterpret_cast<const char *>(patcher.solveSymbol(KernelPatcher::KernelID, "_version"));
++    if (!version || strcmp(version, target) != 0) {
++        patcher.clearError();
++        SYSLOG(MODULE_SHORT, "APFS guard skipped: unmatched kernel build");
++        return;
++    }
++    invalidate = reinterpret_cast<decltype(invalidate)>(patcher.solveSymbol(KernelPatcher::KernelID, "_ubc_msync"));
++    generation = reinterpret_cast<decltype(generation)>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_vid"));
++    if (!invalidate || !generation || !(lock = IOSimpleLockAlloc())) {
++        patcher.clearError();
++        SYSLOG(MODULE_SHORT, "APFS guard unavailable");
++        return;
++    }
++    KernelPatcher::RouteRequest request("_vnode_pagein", pagein, originalPagein);
++    if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1)) {
++        patcher.clearError();
++        IOSimpleLockFree(lock);
++        lock = nullptr;
++        SYSLOG(MODULE_SHORT, "failed to install APFS guard");
++        return;
++    }
++    __atomic_store_n(&enabled, true, __ATOMIC_RELEASE);
++    schedulePublish();
++    SYSLOG(MODULE_SHORT, "24H326 APFS guard enabled");
++}
++} // namespace PageGuard
++
+ 
+ class EXPORT BlueToolFixup : public IOService {
+     OSDeclareDefaultStructors(BlueToolFixup)
+@@ -37,6 +150,16 @@ bool BlueToolFixup::start(IOService *provider) {
+         return false;
+     }
+     setProperty("VersionInfo", kextVersion);
++    if (PageGuard::requested()) {
++        setProperty("CacheGuardBuild", "24H326");
++        auto call = thread_call_allocate(PageGuard::publish, this);
++        if (call) {
++            // The service and Lilu callbacks live until shutdown.
++            retain();
++            __atomic_store_n(&PageGuard::publishCall, call, __ATOMIC_RELEASE);
++            PageGuard::schedulePublish();
++        }
++    }
+     registerService();
+     
+     return true;
+@@ -421,29 +544,31 @@ static mach_vm_address_t orig_cs_validate {};
+ 
+ #pragma mark - Kernel patching code
+ 
+-static inline void searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
+-    if (KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize))
++static inline bool searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
++    const bool matched = KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize);
++    if (matched)
+         DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
++    return matched;
+ }
+ 
+ template <size_t findSize, size_t replaceSize, typename T>
+-static inline void searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&patch)[replaceSize]) {
+-    searchAndPatch(haystack, haystackSize, path, needle, findSize * sizeof(T), patch, replaceSize * sizeof(T));
++static inline bool searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&patch)[replaceSize]) {
++    return searchAndPatch(haystack, haystackSize, path, needle, findSize * sizeof(T), patch, replaceSize * sizeof(T));
+ }
+ 
+-static inline void searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
+-    if (KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize))
++static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
++    const bool matched = KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize);
++    if (matched)
+         DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
++    return matched;
+ }
+ 
+ template <size_t findSize, size_t findMaskSize, size_t replaceSize, size_t replaceMaskSize, typename T>
+-static inline void searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
+-    searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
++static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
++    return searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
+ }
+ 
+ 
+-
+-
+ static bool searchAndPatchNamedWithMask(const void *haystack, size_t haystackSize, const char *path, const char *name, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
+     if (!KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize))
+         return false;
+@@ -466,35 +591,38 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
+     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+     static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
+     if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
++        bool matched = false;
+         if (strcmp(path + dirLength, "BlueTool") == 0) {
+-            searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
++            matched |= searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
+             if (shouldPatchBoardId)
+-                searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
++            if (matched)
++                PageGuard::record(PageGuard::blueTool, vp, page_offset);
+         }
+         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
+-            searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
+-            searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
++            matched |= searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
++            matched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
+             if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
+-                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
+             if (getKernelVersion() >= KernelVersion::Sequoia)
+-                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
+             if (getKernelVersion() == KernelVersion::Tahoe) {
+-                searchAndPatch(data, PAGE_SIZE, path, kSkipEventMaskPage2FailureOriginal26_7, kSkipEventMaskPage2FailurePatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kSkipScanStoppedRestartOriginal26_7, kSkipScanStoppedRestartPatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kUsePublicLeAddressOriginal26_7, kUsePublicLeAddressPatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kDeferRemoteVersionOriginal26_7, kDeferRemoteVersionPatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kSkipRemoteVersionReadOriginal26_7, kSkipRemoteVersionReadPatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kKeepEncryptionChangeV1Original26_7, kKeepEncryptionChangeV1Patched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kLeEventMaskOriginal26_7, kLeEventMaskPatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kDefaultPhyOriginal26_7, kDefaultPhyPatched26_7);
+-                searchAndPatch(data, PAGE_SIZE, path, kSkipPhyWaitOriginal26_7, kSkipPhyWaitPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kSkipEventMaskPage2FailureOriginal26_7, kSkipEventMaskPage2FailurePatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kSkipScanStoppedRestartOriginal26_7, kSkipScanStoppedRestartPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kUsePublicLeAddressOriginal26_7, kUsePublicLeAddressPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kDeferRemoteVersionOriginal26_7, kDeferRemoteVersionPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kSkipRemoteVersionReadOriginal26_7, kSkipRemoteVersionReadPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kKeepEncryptionChangeV1Original26_7, kKeepEncryptionChangeV1Patched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kLeEventMaskOriginal26_7, kLeEventMaskPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kDefaultPhyOriginal26_7, kDefaultPhyPatched26_7);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, kSkipPhyWaitOriginal26_7, kSkipPhyWaitPatched26_7);
+             }
+             if (shouldPatchNvramCheck)
+-                searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
++                matched |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
+             if (shouldPatchBoardId)
+-                searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
++                matched |= searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+             if (shouldPatchAddress)
+-                searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
++                matched |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
+             if (shouldPatchA2DPCheck) {
+                 bool patched = false;
+                 
+@@ -507,11 +635,14 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
+                     patched |= searchAndPatchNamedWithMask(data, PAGE_SIZE, path, "fast-connect A2DP BT-clock gate (macOS 12/13)", kFastConnectA2DPGateOriginal12_0, kFastConnectA2DPGateMask12_0, kFastConnectA2DPGatePatched12_0, kFastConnectA2DPGateMask12_0);
+                 }
+ 
++                matched |= patched;
+                 if (!patched && !loggedA2DPCheckMiss) {
+                     loggedA2DPCheckMiss = true;
+                     SYSLOG(MODULE_SHORT, "[a2dpcheck] enabled for bluetoothd, but no known FastConnect Gate pattern was seen yet");
+                 }
+             }
++            if (matched)
++                PageGuard::record(PageGuard::bluetoothd, vp, page_offset);
+         }
+     }
+ }
+@@ -547,8 +678,11 @@ static void pluginStart() {
+         if (shouldPatchA2DPCheck)
+             SYSLOG(MODULE_SHORT, "[a2dpcheck] bluetoothd Read Clock workaround enabled (fast-connect A2DP bypass)");
+         KernelPatcher::RouteRequest csRoute = KernelPatcher::RouteRequest("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
+-        if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
++        if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1)) {
+             SYSLOG(MODULE_SHORT, "failed to route cs validation pages");
++            return;
++        }
++        PageGuard::install(patcher);
+     });
+ }
+ 
+diff --git a/BrcmPatchRAM/PageGuard.hpp b/BrcmPatchRAM/PageGuard.hpp
+new file mode 100644
+index 0000000..5c68116
+--- /dev/null
++++ b/BrcmPatchRAM/PageGuard.hpp
+@@ -0,0 +1,52 @@
++// 2026-12-17, BlueToolFixup APFS page selection for the 24H326 x86_64 kernel.
++// Cache eviction approach: https://github.com/acidanthera/bugtracker/issues/2575
++// The APFS verification units seen here are 16 KiB (four 4 KiB VM pages).
++#pragma once
++
++namespace PageGuard {
++constexpr uint64_t blockSize = 16384;
++constexpr unsigned maxPages = 16;
++
++struct FilePages {
++    vnode_t node;
++    uint32_t generation;
++    unsigned count;
++    bool invalidating;
++    uint64_t offsets[maxPages];
++
++    // The caller serializes updates. Only dereference the live caller's vnode.
++    void record(vnode_t current, uint32_t vid, uint64_t page) {
++        if (page % PAGE_SIZE || page > static_cast<uint64_t>(INT64_MAX) - PAGE_SIZE)
++            return;
++        if (__atomic_load_n(&node, __ATOMIC_RELAXED) != current || generation != vid) {
++            count = 0;
++            generation = vid;
++            __atomic_store_n(&node, current, __ATOMIC_RELEASE);
++        }
++        for (unsigned i = 0; i < count; ++i)
++            if (offsets[i] == page)
++                return;
++        if (count < maxPages)
++            offsets[count++] = page;
++    }
++
++    unsigned neighbours(vnode_t current, uint32_t vid, uint64_t start,
++                        uint64_t size, uint64_t required, uint64_t *result) const {
++        if (__atomic_load_n(&node, __ATOMIC_RELAXED) != current || generation != vid ||
++            !size || required >= size || start > UINT64_MAX - (size - 1))
++            return 0;
++
++        const auto firstBlock = start / blockSize;
++        const auto lastBlock = (start + size - 1) / blockSize;
++        const auto faultPage = (start + required) / PAGE_SIZE;
++        unsigned n = 0;
++        for (unsigned i = 0; i < count; ++i) {
++            const auto page = offsets[i];
++            const auto block = page / blockSize;
++            if (block >= firstBlock && block <= lastBlock && page / PAGE_SIZE != faultPage)
++                result[n++] = page;
++        }
++        return n;
++    }
++};
++} // namespace PageGuard
+diff --git a/README.md b/README.md
+index 63f92ca..fe73736 100644
+--- a/README.md
++++ b/README.md
+@@ -183,6 +183,10 @@ It is recommended to do it through OpenCore NVRAM section. On macOS 14 and older
+ 
+ On macOS 14 and newer, `BlueToolFixup` no longer automatically patches `board-id` for USB Bluetooth support; add `-btlfxboardid` to boot arguments if your SMBIOS requires it.
+ 
++On macOS Sequoia 15.8.4 (24H326, x86_64), `-btlfxapfs` opts into an experimental workaround for [APFS verification failures during Bluetooth page-ins](https://github.com/acidanthera/bugtracker/issues/2575). It hooks the system page-in path and invalidates tracked neighbouring pages in `bluetoothd` and `BlueTool` before APFS reads the block. The guard requires an exact kernel match. Remove the argument or use `-btlfxnoevict` and reboot to disable it.
++
++Check `ioreg -r -c BlueToolFixup -d 1 -l -w0` for `CacheGuardActive`. The `CacheInvalidations` and `CacheErrors` counters report successful and failed invalidation calls.
++
+ ### Supported Devices
+ 
+ BrcmPatchRAM supports any Broadcom USB bluetooth device based on the BCM20702 chipset (possibly other chipsets are supported also, but this has not been tested).
+diff --git a/Tests/PageGuard.cpp b/Tests/PageGuard.cpp
+new file mode 100644
+index 0000000..650d5ba
+--- /dev/null
++++ b/Tests/PageGuard.cpp
+@@ -0,0 +1,54 @@
++// clang++ -std=c++14 -IBrcmPatchRAM Tests/PageGuard.cpp -o test_pages
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++using vnode_t = void *;
++constexpr unsigned PAGE_SIZE = 4096;
++#include "PageGuard.hpp"
++
++int main() {
++    PageGuard::FilePages file {};
++    uint64_t result[PageGuard::maxPages] {};
++    int object, other;
++    // Physical file offsets from bluetoothd on 24H326, including the fat header.
++    const uint64_t modified[] {856064, 1798144, 3051520, 3276800};
++    for (auto offset : modified) {
++        file.record(&object, 7, offset);
++        file.record(&object, 7, offset);
++    }
++    assert(file.count == 4);
++    for (auto offset : modified) {
++        const auto block = offset / PageGuard::blockSize * PageGuard::blockSize;
++        for (unsigned required = 0; required < PageGuard::blockSize; required += PAGE_SIZE) {
++            const auto fault = block + required;
++            const unsigned expected = fault == offset ? 0U : 1U;
++            assert(file.neighbours(&object, 7, fault, PAGE_SIZE, 0, result) == expected);
++            if (expected)
++                assert(result[0] == offset);
++            assert(file.neighbours(&object, 7, block, PageGuard::blockSize, required, result) == expected);
++            if (expected)
++                assert(result[0] == offset);
++        }
++    }
++    assert(file.neighbours(&other, 7, 864256, PAGE_SIZE, 0, result) == 0);
++    assert(file.neighbours(&object, 8, 864256, PAGE_SIZE, 0, result) == 0);
++    assert(file.neighbours(&object, 7, 868352, PAGE_SIZE, 0, result) == 0);
++    assert(file.neighbours(&object, 7, 864256, 0, 0, result) == 0);
++    assert(file.neighbours(&object, 7, 864256, PAGE_SIZE, PAGE_SIZE, result) == 0);
++    assert(file.neighbours(&object, 7, UINT64_MAX - 7, PAGE_SIZE, 0, result) == 0);
++    file.record(&object, 8, 225280);
++    file.record(&object, 8, 225281);
++    file.record(&object, 8, UINT64_MAX - (PAGE_SIZE - 1));
++    assert(file.count == 1 && file.neighbours(&object, 8, 864256, PAGE_SIZE, 0, result) == 0);
++    assert(file.neighbours(&object, 8, 212992, PAGE_SIZE, 0, result) == 1 && result[0] == 225280);
++
++    // A cluster straddles two verification blocks. Keep the requested page
++    // even if it is itself patched, and return neighbours from both blocks.
++    file.record(&other, 9, 0);
++    file.record(&other, 9, 4 * PAGE_SIZE);
++    file.record(&other, 9, 5 * PAGE_SIZE);
++    assert(file.neighbours(&other, 9, 3 * PAGE_SIZE, 2 * PAGE_SIZE, PAGE_SIZE, result) == 2);
++    assert(result[0] == 0 && result[1] == 5 * PAGE_SIZE);
++    assert(file.neighbours(&object, 8, 212992, PAGE_SIZE, 0, result) == 0);
++    puts("PASS: 24H326 Bluetooth pages, clustered reads, unrelated files, range and generation guards");
++}
+-- 
+2.43.0
+
+
+From 3561650f35f2cbd26a7332fdb8d00b0bd3be17a7 Mon Sep 17 00:00:00 2001
+From: cyberpika17 <cyberpika17@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:30:49 -0800
+Subject: [PATCH 3/4] Adjust scan-stopped call displacement for 26.7.3 25G342
+
+---
+ BrcmPatchRAM/BlueToolFixup.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/BrcmPatchRAM/BlueToolFixup.cpp b/BrcmPatchRAM/BlueToolFixup.cpp
+index 1a76027..dff4c4f 100644
+--- a/BrcmPatchRAM/BlueToolFixup.cpp
++++ b/BrcmPatchRAM/BlueToolFixup.cpp
+@@ -308,14 +308,14 @@ static const uint8_t kSkipScanStoppedRestartOriginal26_7[] =
+ {
+     0x84, 0xC0,                         // test al, al
+     0x75, 0x62,                         // jnz  short <return>
+-    0xE8, 0x85, 0x41, 0xC5, 0xFF        // call <get daemon>
++    0xE8, 0x75, 0x41, 0xC5, 0xFF        // call <get daemon> (25G342: rel32 0xFFC54175)
+ };
+ 
+ static const uint8_t kSkipScanStoppedRestartPatched26_7[] =
+ {
+     0x84, 0xC0,                         // test al, al
+     0xEB, 0x62,                         // jmp  short <return>
+-    0xE8, 0x85, 0x41, 0xC5, 0xFF        // call <get daemon>
++    0xE8, 0x75, 0x41, 0xC5, 0xFF        // call <get daemon> (25G342: rel32 0xFFC54175)
+ };
+ 
+ // Workaround for controllers that enforce the LE own address type, such as RTL8922.
+-- 
+2.43.0
+
+
+From 7890176f24acc3284a451bb9567f259962f7cb94 Mon Sep 17 00:00:00 2001
+From: cyberpika17 <cyberpika17@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:32:44 -0800
+Subject: [PATCH 4/4] Page guard: enable on macOS 26 Tahoe by default (Yoga 7
+ build)
+
+---
+ BrcmPatchRAM/BlueToolFixup.cpp | 26 ++++++++++++++++----------
+ 1 file changed, 16 insertions(+), 10 deletions(-)
+
+diff --git a/BrcmPatchRAM/BlueToolFixup.cpp b/BrcmPatchRAM/BlueToolFixup.cpp
+index dff4c4f..691ae2b 100644
+--- a/BrcmPatchRAM/BlueToolFixup.cpp
++++ b/BrcmPatchRAM/BlueToolFixup.cpp
+@@ -5,6 +5,10 @@
+ //  Created by Dhinak G on 6/11/21.
+ //  2026-12-17: Track patched VM pages and invalidate their cached
+ //  copies before adjacent faults on Sequoia 24H326. See PageGuard.hpp.
++//  2026-12-17 (Yoga 7 14AKP10 build): page guard enabled on macOS 26
++//  (Tahoe; tested target 26.7.3 25G342) by default instead of 24H326 only;
++//  off with -btlfxnoevict. bluetoothd crashed there with "Data hash mismatch
++//  for 16384 bytes at offset 1982464" (acidanthera/bugtracker#2575).
+ //
+ 
+ 
+@@ -94,20 +98,22 @@ static int pagein(vnode_t vp, upl_t upl, upl_offset_t required, vm_object_offset
+ }
+ 
+ static bool requested() {
+-    return checkKernelArgument("-btlfxapfs") && !checkKernelArgument("-btlfxnoevict") &&
+-           !checkKernelArgument("-x");
++    // Yoga build: on by default on macOS 26 (Tahoe); -btlfxapfs still turns it on elsewhere.
++    if (checkKernelArgument("-btlfxnoevict") || checkKernelArgument("-x"))
++        return false;
++    return getKernelVersion() == KernelVersion::Tahoe || checkKernelArgument("-btlfxapfs");
+ }
+ 
+ static void install(KernelPatcher &patcher) {
+-    if (getKernelVersion() != KernelVersion::Sequoia || getKernelMinorVersion() != 6 || !requested())
++    if (!requested())
+         return;
+-    constexpr char target[] = "Darwin Kernel Version 24.6.0: Fri Nov 20 15:31:39 PST 2026; root:xnu-11417.140.69.714.21~3/RELEASE_X86_64";
+-    auto version = reinterpret_cast<const char *>(patcher.solveSymbol(KernelPatcher::KernelID, "_version"));
+-    if (!version || strcmp(version, target) != 0) {
+-        patcher.clearError();
+-        SYSLOG(MODULE_SHORT, "APFS guard skipped: unmatched kernel build");
++    const bool sequoia24H326 = getKernelVersion() == KernelVersion::Sequoia && getKernelMinorVersion() == 6;
++    if (getKernelVersion() != KernelVersion::Tahoe && !sequoia24H326) {
++        SYSLOG(MODULE_SHORT, "APFS guard skipped: only macOS 26 and 24H326 are covered");
+         return;
+     }
++    // vnode_pagein(vp, upl, upl_offset, f_offset, size, flags, errorp) has this form in
++    // xnu-11417 and xnu-12377 (bsd/vm/vnode_pager.c); it is routed below.
+     invalidate = reinterpret_cast<decltype(invalidate)>(patcher.solveSymbol(KernelPatcher::KernelID, "_ubc_msync"));
+     generation = reinterpret_cast<decltype(generation)>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_vid"));
+     if (!invalidate || !generation || !(lock = IOSimpleLockAlloc())) {
+@@ -125,7 +131,7 @@ static void install(KernelPatcher &patcher) {
+     }
+     __atomic_store_n(&enabled, true, __ATOMIC_RELEASE);
+     schedulePublish();
+-    SYSLOG(MODULE_SHORT, "24H326 APFS guard enabled");
++    SYSLOG(MODULE_SHORT, "APFS page-in guard enabled");
+ }
+ } // namespace PageGuard
+ 
+@@ -151,7 +157,7 @@ bool BlueToolFixup::start(IOService *provider) {
+     }
+     setProperty("VersionInfo", kextVersion);
+     if (PageGuard::requested()) {
+-        setProperty("CacheGuardBuild", "24H326");
++        setProperty("CacheGuardBuild", "Tahoe (Yoga 7 build, 2026-12-17)");
+         auto call = thread_call_allocate(PageGuard::publish, this);
+         if (call) {
+             // The service and Lilu callbacks live until shutdown.
+-- 
+2.43.0
+

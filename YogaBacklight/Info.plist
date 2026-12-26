@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>YogaBacklight</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.yoga.Backlight</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>YogaBacklight</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>1.2.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>YogaBacklightDisplay</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>local.yoga.Backlight</string>
+			<key>IOClass</key>
+			<string>YogaBacklightDisplay</string>
+			<key>IOProbeScore</key>
+			<integer>3500</integer>
+			<key>IOProviderClass</key>
+			<string>IODisplayConnect</string>
+			<key>YogaMaxNits</key>
+			<integer>400</integer>
+			<key>YogaMinNits</key>
+			<integer>4</integer>
+			<key>YogaStartNits</key>
+			<integer>250</integer>
+		</dict>
+		<key>YogaBacklightLoader</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>local.yoga.Backlight</string>
+			<key>IOClass</key>
+			<string>YogaBacklightLoader</string>
+			<key>IOMatchCategory</key>
+			<string>YogaBacklightLoader</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+		</dict>
+	</dict>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT. AUX sequence after krackan-radeon-macos (mesboot) and Linux DC; parameter set after StrixAMDFB.</string>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOGraphicsFamily</key>
+		<string>1.0.0b1</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>1.0.0b1</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>8.0</string>
+		<key>com.apple.kpi.unsupported</key>
+		<string>8.0</string>
+	</dict>
+</dict>
+</plist>

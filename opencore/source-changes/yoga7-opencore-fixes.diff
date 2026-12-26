@@ -1,0 +1,175 @@
+diff --git a/Library/OcAfterBootCompatLib/BootCompatInternal.h b/Library/OcAfterBootCompatLib/BootCompatInternal.h
+index d6cb188..2f27cef 100644
+--- a/Library/OcAfterBootCompatLib/BootCompatInternal.h
++++ b/Library/OcAfterBootCompatLib/BootCompatInternal.h
+@@ -51,7 +51,7 @@
+   Runtime descriptor number to virtualise.
+   Currently hardocded for simplicity.
+ **/
+-#define RT_DESC_ENTRY_NUM  ((UINTN) 64)
++#define RT_DESC_ENTRY_NUM  ((UINTN) 1024)
+ 
+ /**
+   Kernel static vaddr mapping base.
+@@ -790,4 +790,13 @@ AppleRelocationCallGate64 (
+   IN     UINTN                KcgArg2
+   );
+ 
++/**
++  Wrap gRT->ConvertPointer during SetVirtualAddressMap so that a firmware
++  driver whose pointer conversion fails with EFI_NOT_FOUND carries on.
++**/
++VOID
++OcInstallConvertPointerFix (
++  VOID
++  );
++
+ #endif // BOOT_COMPAT_INTERNAL_H
+diff --git a/Library/OcAfterBootCompatLib/KernelSupport.c b/Library/OcAfterBootCompatLib/KernelSupport.c
+index 53ca61a..cc79737 100644
+--- a/Library/OcAfterBootCompatLib/KernelSupport.c
++++ b/Library/OcAfterBootCompatLib/KernelSupport.c
+@@ -654,6 +654,11 @@ AppleMapPrepareMemState (
+     }
+   }
+ 
++  //
++  // Let firmware drivers that stall on a failed pointer conversion carry on.
++  //
++  OcInstallConvertPointerFix ();
++
+   //
+   // Virtualize RT services with all needed fixes.
+   //
+diff --git a/Library/OcAfterBootCompatLib/OcAfterBootCompatLib.inf b/Library/OcAfterBootCompatLib/OcAfterBootCompatLib.inf
+index f57669c..f212b9f 100644
+--- a/Library/OcAfterBootCompatLib/OcAfterBootCompatLib.inf
++++ b/Library/OcAfterBootCompatLib/OcAfterBootCompatLib.inf
+@@ -38,6 +38,7 @@
+   RelocationBlock.c
+   RelocationCallGate.h
+   ServiceOverrides.c
++  RuntimeConvertFix.c
+ 
+ [Sources.Ia32]
+   Ia32/KernelSupport32.c
+diff --git a/Library/OcCpuLib/OcCpuLib.c b/Library/OcCpuLib/OcCpuLib.c
+index d373a57..829d444 100644
+--- a/Library/OcCpuLib/OcCpuLib.c
++++ b/Library/OcCpuLib/OcCpuLib.c
+@@ -638,8 +638,11 @@ ScanAmdProcessor (
+   UINT8    CoreDivisorID;
+   UINT8    Divisor;
+   UINT8    MaxBusRatio;
++  UINT32   Fid12;
+   BOOLEAN  Recalculate;
+ 
++  Fid12 = 0;
++
+   //
+   // For logging purposes (the first call to these functions might happen
+   // before logging is fully initialised), do not use the cached results in
+@@ -692,19 +695,24 @@ ScanAmdProcessor (
+     switch (Cpu->ExtFamily) {
+       case AMD_CPU_EXT_FAMILY_1AH:
+         if (Cpu->CPUFrequencyFromVMT == 0) {
++          //
++          // PStateDef0 holds a 12-bit FID. On Family 1Ah the core frequency is FID * 5 MHz
++          // (Linux cpupower / Xen use the same formula). The FID must not be narrowed to
++          // UINT8 before the scaling: a Ryzen AI 9 HX 370 has FID 400 (2000 MHz), which
++          // wrapped to 208 and made FSBFrequency 9.6 MHz instead of the 100 MHz reference
++          // clock every other Zen part reports. XNU derives all its LAPIC timer
++          // conversions from that value, so timers fired ~10x too early.
++          //
+           CofVid          = AsmReadMsr64 (K10_PSTATE_STATUS);
+-          CoreFrequencyID = (UINT8)BitFieldRead64 (CofVid, 0, 11); // 12-bit field for FID
+-
+-          // On AMD Family 1Ah and later, if the Frequency ID (FID) exceeds 0x0f,
+-          // the core frequency is scaled by a factor of 5. This scaling behavior
+-          // is based on Linux kernel logic for handling higher frequency multipliers
+-          // in newer AMD CPUs, where the FID no longer directly correlates to the
+-          // bus ratio.
+-          if (CoreFrequencyID > 0x0f) {
+-            CoreFrequencyID *= 5;
+-          }
++          Fid12           = (UINT32)BitFieldRead64 (CofVid, 0, 11);
++          CoreFrequencyID = (UINT8)(Fid12 > 0xFF ? 0xFF : Fid12);   // for logging only
+ 
+-          MaxBusRatio = (UINT8)(CoreFrequencyID);
++          //
++          // The reference clock is 100 MHz, so the bus ratio is the TSC frequency in units of
++          // 100 MHz. The TSC runs at the P0 frequency, so derive it from the measured TSC;
++          // this is identical to what the 17h/19h path computes (FSB = TSC / ratio).
++          //
++          MaxBusRatio = (UINT8)DivU64x32 (Cpu->CPUFrequency + 50000000ULL, 100000000);
+         }
+ 
+         //
+@@ -814,8 +822,6 @@ ScanAmdProcessor (
+       //
+       if (MaxBusRatio == 0) {
+         Cpu->FSBFrequency = 100000000; // 100 MHz like Intel part.
+-      } else if (Cpu->ExtFamily == AMD_CPU_EXT_FAMILY_1AH) {
+-        Cpu->FSBFrequency = DivU64x32 (Cpu->CPUFrequency, CoreFrequencyID);  // No divisor for Family 1Ah
+       } else {
+         Cpu->FSBFrequency = DivU64x32 (Cpu->CPUFrequency, MaxBusRatio);
+       }
+diff --git a/Library/OcAfterBootCompatLib/RuntimeConvertFix.c b/Library/OcAfterBootCompatLib/RuntimeConvertFix.c
+new file mode 100644
+index 0000000..64f9bf4
+--- /dev/null
++++ b/Library/OcAfterBootCompatLib/RuntimeConvertFix.c
+@@ -0,0 +1,53 @@
++/** @file
++  ConvertPointer fix for firmware that stalls on a failed conversion.
++
++  On the Lenovo Yoga 7 2-in-1 14AKP10 (BIOS QXCN21WW) one runtime driver
++  converts a pointer into a reserved, non-runtime region (0x7B5140E0, in
++  0x78000000-0x7BFFFFFF) during SetVirtualAddressMap. The conversion fails
++  with EFI_NOT_FOUND and the driver never returns, so macOS never starts.
++
++  While macOS calls SetVirtualAddressMap, this wraps gRT->ConvertPointer and
++  reports success for EFI_NOT_FOUND on a non-NULL pointer, leaving the
++  pointer unchanged. Every other result is passed through.
++**/
++
++#include "BootCompatInternal.h"
++
++#include <Library/BaseLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++
++STATIC EFI_CONVERT_POINTER  mOrigConvertPointer = NULL;
++
++STATIC
++EFI_STATUS
++EFIAPI
++OcFixedConvertPointer (
++  IN     UINTN  DebugDisposition,
++  IN OUT VOID   **Address
++  )
++{
++  EFI_STATUS  Status;
++
++  Status = mOrigConvertPointer (DebugDisposition, Address);
++
++  if ((Status == EFI_NOT_FOUND) && (Address != NULL) && (*Address != NULL)) {
++    return EFI_SUCCESS;
++  }
++
++  return Status;
++}
++
++VOID
++OcInstallConvertPointerFix (
++  VOID
++  )
++{
++  if ((gRT == NULL) || (mOrigConvertPointer != NULL) || (gRT->ConvertPointer == NULL)) {
++    return;
++  }
++
++  mOrigConvertPointer = gRT->ConvertPointer;
++  gRT->ConvertPointer = OcFixedConvertPointer;
++  gRT->Hdr.CRC32      = 0;
++  gRT->Hdr.CRC32      = CalculateCrc32 (gRT, gRT->Hdr.HeaderSize);
++}

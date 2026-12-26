@@ -1,0 +1,4 @@
+build/
+fw_rtl8922au.h
+*.bin
+.DS_Store
