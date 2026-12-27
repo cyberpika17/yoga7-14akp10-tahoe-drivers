@@ -18,11 +18,19 @@ Drivers and OpenCore patches that make the **Lenovo Yoga 7 2-in-1 14AKP10** (Ryz
 [`opencore/`](opencore/) has the cleaned OpenCore settings, ACPI tables and source changes this laptop starts with, and a list of the drivers to add.
 
 ## Written but never run on hardware
-`experimental/YogaMic` (built-in microphones, AMD ACP) and `experimental/YogaFold` (keyboard and trackpad off while folded). Their logic passes simulated tests, nothing more.
+> **Do not build or load `experimental/YogaMic` and `experimental/YogaFold` (both 1.0.0).** Reviews found faults in them; the YogaFold one can leave the keyboard switched off. Corrected versions exist and have passed reviews and simulated tests, but they are published here only after they have been seen working on the laptop. Progress: [issue 1](../../issues/1) and [issue 2](../../issues/2).
 
-## Known problems
-- Long copies to external USB disks can reset the USB controller. The cause is unknown.
-- Sleep, AirDrop, the built-in microphones and external displays do not work.
+## Known problems, and where they are tracked
+| Problem | State | Issue |
+|---|---|---|
+| Built-in microphones do not work | driver written and reviewed, not yet run on hardware | [#1](../../issues/1) |
+| Keyboard and touchpad stay active when folded; some special keys do nothing | drivers written and reviewed, not yet run on hardware | [#2](../../issues/2) |
+| Touchpad and touchscreen sometimes dead after a start | likely cause found, small patch prepared | [#3](../../issues/3) |
+| Long copies to external USB disks can reset the USB controller | likely cause found, driver written and reviewed, not yet run on hardware | [#4](../../issues/4) |
+| No sleep | known limitation; a screen-only rest is prepared | [#5](../../issues/5) |
+| High idle power | measurement first | [#6](../../issues/6) |
+
+- AirDrop and external displays do not work. The graphics side (external displays, video decoding) belongs to the display driver project.
 - Setting your own serial numbers is up to you; none are in here.
 
 ## Build
